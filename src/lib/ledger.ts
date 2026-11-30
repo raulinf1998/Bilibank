@@ -7,9 +7,9 @@
 */
 
 import type { Account, Tx } from "./mock";
+import { isTransfer, transferLegs, transferPairs } from "./pairs";
 
-/** Apunte de traspaso: `categoryId` 0 (igual que en el resto de la app). */
-export const isTransfer = (tx: Tx): boolean => tx.categoryId === 0;
+export { isTransfer, transferLegs, pairOf, nextTransferId, transferPairs } from "./pairs";
 
 export interface TransferEndpoints {
   from: Account | undefined;
@@ -26,16 +26,10 @@ export function transferEndpoints(tx: Tx, transactions: Tx[], accounts: Account[
   const self = accounts.find((a) => a.id === tx.accountId);
   if (!isTransfer(tx)) return { from: self, to: undefined };
 
-  const candidates = transactions.filter(
-    (t) =>
-      t.id !== tx.id &&
-      t.categoryId === 0 &&
-      t.date === tx.date &&
-      t.accountId !== tx.accountId &&
-      Math.abs(t.amount + tx.amount) < 0.005,
-  );
-  /* Si hay varios candidatos, el más cercano en id (los traspasos se crean juntos). */
-  const pair = candidates.sort((a, b) => Math.abs(a.id - tx.id) - Math.abs(b.id - tx.id))[0];
+  /* La pareja exacta la decide `transferPairs` (por `transferId` cuando existe),
+     así que dos traspasos iguales el mismo día no se confunden. */
+  const pairId = transferPairs(transactions).get(tx.id);
+  const pair = pairId === undefined ? undefined : transactions.find((t) => t.id === pairId);
   const other = pair ? accounts.find((a) => a.id === pair.accountId) : undefined;
 
   const outgoing = tx.amount < 0;
@@ -93,16 +87,7 @@ export function removeTransaction(
   transactions: Tx[],
   accounts: Account[],
 ): { transactions: Tx[]; accounts: Account[]; removed: number } {
-  const legs = isTransfer(tx)
-    ? transactions.filter(
-        (t) =>
-          t.id === tx.id ||
-          (t.categoryId === 0 &&
-            t.accountId !== tx.accountId &&
-            t.date === tx.date &&
-            Math.abs(t.amount + tx.amount) < 0.005),
-      )
-    : [tx];
+  const legs = transferLegs(tx, transactions);
   const ids = new Set(legs.map((l) => l.id));
   return {
     transactions: transactions.filter((t) => !ids.has(t.id)),

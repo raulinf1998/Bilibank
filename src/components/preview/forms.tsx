@@ -209,6 +209,8 @@ function TransactionForm({
         if (transferEdit) {
           updateTransfer(editing.id, { from: fromId, to: toId, amount: value, date, concept: conceptText || "Traspaso" });
         } else {
+          /* Un solo borrado: `deleteTransaction` ya se lleva las dos patas del
+             traspaso y revierte el saldo una sola vez. */
           deleteTransaction(editing.id);
           addTransfer(fromId, toId, value, date, conceptText || "Traspaso");
         }
@@ -224,10 +226,10 @@ function TransactionForm({
           note: note.trim() || undefined,
         };
         if (transferEdit) {
-          /* Cambio de traspaso a gasto/ingreso: se quitan las dos patas y se crea el movimiento. */
-          const pairId = ends?.pairId;
+          /* Cambio de traspaso a gasto/ingreso: basta con borrar una pata (se
+             lleva las dos y revierte el saldo una sola vez) y crear el
+             movimiento. Borrar también la pareja revertiría el dinero dos veces. */
           deleteTransaction(editing.id);
-          if (pairId !== undefined) deleteTransaction(pairId);
           addTransaction(next);
         } else {
           updateTransaction(editing.id, next);

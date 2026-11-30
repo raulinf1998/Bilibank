@@ -74,6 +74,16 @@ export interface Tx {
   operationId?: number;
   /** Producto al que pertenece esa operación */
   productId?: number;
+  /**
+   * Traspaso concreto al que pertenece este apunte. Las dos patas de un
+   * traspaso comparten `transferId`, así que dos traspasos del mismo día, la
+   * misma cuenta y el mismo importe siguen siendo distinguibles: borrar uno no
+   * toca el otro.
+   *
+   * Es opcional porque los datos importados de otras apps no lo traen; en ese
+   * caso las patas se emparejan por día, importe y cuentas (ver `pairs.ts`).
+   */
+  transferId?: number;
 }
 
 export interface Operation {

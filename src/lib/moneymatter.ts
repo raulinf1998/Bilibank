@@ -291,7 +291,15 @@ export function buildSnapshot(files: Record<string, string>, options: BuildOptio
       name,
       kind: "corriente",
       balance: round2(balance),
-      initialBalance: round2(num(row.InitialBalance) || balance),
+      /* El dinero inicial es el que trae el export (puede ser 0: entonces los
+         movimientos son toda la historia de la cuenta). Sólo si el export no
+         trae la columna se deduce restando los movimientos al saldo actual;
+         usar el saldo actual como punto de partida duplicaría el dinero. */
+      initialBalance: round2(
+        typeof row.InitialBalance === "string" && row.InitialBalance.trim() !== ""
+          ? num(row.InitialBalance)
+          : balance,
+      ),
       colorIdx: (accounts.length * 3) % 12,
       history: bucket ? monthlyHistory(bucket.dates, bucket.values, balance) : Array(12).fill(round2(balance)),
       archived: (row.Status ?? "").toLowerCase() === "archived" ? true : undefined,

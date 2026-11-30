@@ -90,6 +90,36 @@ export function migrateInvestmentCash(
 }
 
 /**
+ * Arregla el dinero inicial que se guardó mal al importar.
+ *
+ * Versiones anteriores guardaban `initialBalance` como el saldo del momento
+ * cuando el export traía 0 (que es lo normal). Eso hacía que el punto de
+ * partida coincidiera con el saldo actual, y recontar duplicaba el dinero.
+ *
+ * La señal es inconfundible: si el punto de partida es exactamente el saldo y la
+ * cuenta tiene movimientos, ese «inicial» no es un dinero inicial sino el saldo
+ * de hoy. En ese caso se pone a 0, que es lo que dice el export. Sólo se tocan
+ * cuentas corrientes con movimientos, así que no hay riesgo de estropear una
+ * cuenta que de verdad arrancara con ese saldo y no tuviera historia.
+ */
+export function migrateOpeningBalance(
+  accounts: Account[],
+  transactions: Tx[],
+): { accounts: Account[]; migrated: number } {
+  let migrated = 0;
+  const next = accounts.map((a) => {
+    if (a.kind !== "corriente") return a;
+    if (typeof a.initialBalance !== "number") return a;
+    if (Math.abs(a.initialBalance - a.balance) > 0.004) return a;
+    const hasMovements = transactions.some((t) => t.accountId === a.id);
+    if (!hasMovements) return a;
+    migrated += 1;
+    return { ...a, initialBalance: 0 };
+  });
+  return { accounts: migrated ? next : accounts, migrated };
+}
+
+/**
  * Refresca el efectivo guardado en las cuentas de inversión a partir del libro.
  * Se llama cuando cambian los movimientos o las cuentas.
  */
@@ -234,4 +264,137 @@ export function transfersNet(accountId: number, transactions: Tx[]): number {
   return round2(
     transactions.filter((t) => t.accountId === accountId && t.categoryId === 0).reduce((sum, t) => sum + t.amount, 0),
   );
+}
+
+/* ------------------------------------------------------------------
+   Recalcular una cuenta desde cero
+   ------------------------------------------------------------------ */
+
+/** Una cuenta que se puede recalcular desde sus movimientos. */
+export type RecalcKind = "corriente" | "inversion";
+
+export interface RecalcPreview {
+  accountId: number;
+  name: string;
+  kind: RecalcKind;
+  /** Lo que vale la cuenta ahora (saldo en corrientes, efectivo en inversión). */
+  current: number;
+  /** Lo que vale al recontar: arranque + la suma de todos sus movimientos. */
+  recalculated: number;
+  /** Diferencia que se va a corregir (`recalculated - current`). */
+  delta: number;
+  /** Número de movimientos que se tienen en cuenta. */
+  movements: number;
+  /** Suma de esos movimientos. */
+  net: number;
+  /** Punto de partida usado en el recálculo. */
+  opening: number;
+  /** En inversión: dinero que hay metido en productos. */
+  invested?: number;
+  /** En inversión: efectivo + productos con el recálculo. */
+  total?: number;
+}
+
+/**
+ * Recalcula una cuenta desde su libro: el saldo es el dinero con el que arranca
+ * más todo lo que ha entrado y salido. Nada más. Es la misma fórmula con la que
+ * la app mueve los saldos al crear y borrar movimientos, así que recontar
+ * arregla cualquier descuadre (por ejemplo, los saldos que se quedaron mal al
+ * borrar traspasos con la versión anterior).
+ *
+ * En las cuentas de inversión el efectivo ya se deriva así, y el valor de los
+ * productos sale de sus participaciones y precios; aquí también se recompone el
+ * dinero invertido a partir de las operaciones.
+ */
+export function recalcPreview(
+  account: Account,
+  holdings: Holding[],
+  transactions: Tx[],
+  openingOverride?: number,
+): RecalcPreview {
+  const movements = transactions.filter((t) => t.accountId === account.id);
+  const net = round2(movements.reduce((sum, t) => sum + t.amount, 0));
+
+  if (account.kind !== "inversion") {
+    const current = round2(account.balance);
+    const opening =
+      typeof openingOverride === "number"
+        ? openingOverride
+        : suggestedOpening(account, transactions);
+    const recalculated = round2(opening + net);
+    return {
+      accountId: account.id,
+      name: account.name,
+      kind: "corriente",
+      current,
+      recalculated,
+      delta: round2(recalculated - current),
+      movements: movements.length,
+      net,
+      opening,
+    };
+  }
+
+  const products = holdings.filter((h) => h.accountId === account.id);
+  const invested = round2(products.reduce((sum, h) => sum + h.invested, 0));
+  const value = round2(products.reduce((sum, h) => sum + h.units * h.price, 0));
+  const opening =
+    typeof openingOverride === "number"
+      ? openingOverride
+      : typeof account.cashOpening === "number"
+        ? account.cashOpening
+        : 0;
+  const current = cashOf(account, holdings, transactions);
+  const recalculated = round2(opening + net);
+  return {
+    accountId: account.id,
+    name: account.name,
+    kind: "inversion",
+    current,
+    recalculated,
+    delta: round2(recalculated - current),
+    movements: movements.length,
+    net,
+    opening,
+    invested,
+    total: round2(recalculated + value),
+  };
+}
+
+/**
+ * Dinero inicial que se le supone a una cuenta al recontar.
+ *
+ * En las cuentas importadas de otra app el punto de partida se guardó mal: en
+ * vez del `InitialBalance` del export (normalmente 0) se guardó el saldo de ese
+ * momento, que ya incluía todos los movimientos. Si se recontara con ese valor,
+ * el dinero saldría duplicado. Los dos rastros que deja ese fallo son:
+ *
+ * - `initialBalance` idéntico al saldo actual (cuenta sin tocar desde el import),
+ * - `initialBalance` idéntico a la suma de los movimientos.
+ *
+ * En los dos casos se supone 0. Si el usuario sabe que arrancó con dinero, puede
+ * cambiarlo a mano en el diálogo de recálculo.
+ */
+export function suggestedOpening(account: Account, transactions: Tx[]): number {
+  if (account.kind === "inversion") return typeof account.cashOpening === "number" ? account.cashOpening : 0;
+  const stored = typeof account.initialBalance === "number" ? account.initialBalance : 0;
+  const net = round2(
+    transactions.filter((t) => t.accountId === account.id).reduce((sum, t) => sum + t.amount, 0),
+  );
+  if (net === 0) return stored;
+  if (Math.abs(stored - account.balance) < 0.005) return 0;
+  if (Math.abs(stored - net) < 0.005) return 0;
+  return stored;
+}
+
+/** Recalcula de golpe las cuentas indicadas (o todas si no se indica ninguna). */
+export function recalcPreviews(
+  accounts: Account[],
+  holdings: Holding[],
+  transactions: Tx[],
+  accountIds?: number[],
+): RecalcPreview[] {
+  return accounts
+    .filter((a) => !accountIds || accountIds.includes(a.id))
+    .map((a) => recalcPreview(a, holdings, transactions));
 }
