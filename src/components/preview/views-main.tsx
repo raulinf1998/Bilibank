@@ -3,7 +3,7 @@
 import { useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import {
   ArrowLeftRight, Briefcase, Building2, ChevronLeft, ChevronRight, Coins, Download, Landmark, Pencil, PiggyBank,
-  Plus, ReceiptText, RefreshCw, Search, ShoppingCart, Trash2, TrendingUp, TriangleAlert, Wallet,
+  Plus, ReceiptText, RefreshCw, Search, ShoppingCart, Trash2, TrendingUp, TriangleAlert, Undo2, Wallet,
 } from "lucide-react";
 import { HOLDING_CATEGORIES, KIND_LABEL, PERIODS, SERIES, holdingValue, subColor, subIconKey, type Account, type Category, type Holding, type Operation, type Tx, periodOptions } from "@/lib/mock";
 import { CAT_ICON, iconNode } from "@/lib/icons";
@@ -863,6 +863,87 @@ function AccountDetail({ id }: { id: number }) {
   return acc.kind === "inversion" ? <InvestmentAccountDetail acc={acc} /> : <CurrentAccountDetail acc={acc} />;
 }
 
+/**
+ * Botón «Deshacer» de una cuenta.
+ *
+ * Deshace la última acción que tocó esta cuenta (borrar un movimiento o un
+ * traspaso, eliminar un producto o una operación, o dar de alta algo). Muestra
+ * qué va a deshacer, así que no hay sorpresas; si no hay nada pendiente queda
+ * desactivado con el motivo.
+ */
+function UndoButton({ accountId, withLabel = false }: { accountId: number; withLabel?: boolean }) {
+  const { undoHistory, undoLast } = usePreview();
+  const pending = undoHistory(accountId);
+  const last = pending[0];
+  if (!last) {
+    return (
+      <Btn
+        variant="ghost"
+        icon={<Undo2 className="h-3.5 w-3.5" />}
+        disabled
+        aria="No hay nada que deshacer en esta cuenta"
+      >
+        Deshacer
+      </Btn>
+    );
+  }
+  return (
+    <Btn
+      variant="ghost"
+      size={withLabel ? "sm" : undefined}
+      icon={<Undo2 className="h-3.5 w-3.5" />}
+      aria={`Deshacer: ${last.label}`}
+      onClick={() => undoLast(accountId)}
+    >
+      {withLabel ? `Deshacer «${last.label}»` : `Deshacer${pending.length > 1 ? ` (${pending.length})` : ""}`}
+    </Btn>
+  );
+}
+
+/**
+ * Aviso con la última acción deshacible de la cuenta. Sólo aparece cuando hay
+ * algo pendiente, para no meter ruido: dice qué se hizo y deja deshacerlo en un
+ * clic (con la lista completa si hay varias).
+ */
+function UndoNotice({ accountId }: { accountId: number }) {
+  const { undoHistory, undoLast } = usePreview();
+  const pending = undoHistory(accountId);
+  const [open, setOpen] = useState(false);
+  if (!pending.length) return null;
+  const last = pending[0];
+  return (
+    <div
+      className="flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-2 text-[11.5px]"
+      style={{ borderRadius: "var(--radius)", background: "var(--accent-soft)", color: "var(--text)" }}
+    >
+      <span className="shrink-0" style={{ color: "var(--accent)" }}>
+        <Undo2 className="h-3.5 w-3.5" />
+      </span>
+      <span className="min-w-0 flex-1">
+        Último cambio en esta cuenta: <b>{last.label}</b>.
+        {pending.length > 1 && (
+          <button type="button" className="ml-1 underline underline-offset-2" onClick={() => setOpen((v) => !v)}>
+            {open ? "ocultar" : `ver los ${pending.length} cambios`}
+          </button>
+        )}
+      </span>
+      <Btn variant="ghost" size="sm" icon={<Undo2 className="h-3.5 w-3.5" />} onClick={() => undoLast(accountId)}>
+        Deshacer
+      </Btn>
+      {open && (
+        <ul className="mt-1 w-full space-y-1">
+          {pending.map((e, i) => (
+            <li key={e.id} className="pv-muted flex items-center gap-2 text-[11px]">
+              <span className="pv-faint tabular-nums">{i + 1}.</span>
+              <span className="min-w-0 flex-1 truncate">{e.label}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function CurrentAccountDetail({ acc, embedded = false }: { acc: Account; embedded?: boolean }) {
   const { arch, isMobile } = useArch();
   const { accounts, holdings, transactions, categories, back, openModal, period } = usePreview();
@@ -894,6 +975,7 @@ function CurrentAccountDetail({ acc, embedded = false }: { acc: Account; embedde
   const actions = (
     <>
       <Btn variant="ghost" icon={<Pencil className="h-3.5 w-3.5" />} onClick={() => openModal({ kind: "editAccount", accountId: acc.id })}>Editar</Btn>
+      <UndoButton accountId={acc.id} />
       <Btn icon={<Plus className="h-3.5 w-3.5" />} onClick={() => openModal({ kind: "tx", accountId: acc.id })}>Nuevo movimiento</Btn>
     </>
   );
@@ -903,6 +985,7 @@ function CurrentAccountDetail({ acc, embedded = false }: { acc: Account; embedde
     <Stack>
       {embedded ? <div className="flex flex-wrap items-center justify-end gap-2">{actions}</div> : <PageHeader onBack={back} kicker={acc.archived ? "Cuenta corriente · archivada" : "Cuenta corriente"} title={acc.name} action={actions} />}
       <PeriodBar />
+      <UndoNotice accountId={acc.id} />
       <KpiGroup items={kpis} />
       <PanelGrid cols="grid-cols-1 xl:grid-cols-3">
         <Panel span="xl:col-span-2">
@@ -1025,6 +1108,7 @@ function InvestmentAccountDetail({ acc, embedded = false }: { acc: Account; embe
   const actions = (
     <>
       <Btn variant="ghost" icon={<Pencil className="h-3.5 w-3.5" />} onClick={() => openModal({ kind: "editAccount", accountId: acc.id })}>Editar</Btn>
+      <UndoButton accountId={acc.id} />
       <Btn variant="ghost" icon={<ArrowLeftRight className="h-3.5 w-3.5" />} onClick={() => openModal({ kind: "transfer" })}>Traspasar</Btn>
       <Btn
         variant="ghost"
@@ -1045,6 +1129,7 @@ function InvestmentAccountDetail({ acc, embedded = false }: { acc: Account; embe
     <Stack>
       {embedded ? <div className="flex flex-wrap items-center justify-end gap-2">{actions}</div> : <PageHeader onBack={back} kicker={`Cuenta de inversión · ${prods.length} productos`} title={acc.name} action={actions} />}
       <PeriodBar />
+      <UndoNotice accountId={acc.id} />
       <KpiGroup items={kpis} />
       {/* El efectivo de una cuenta de inversión se explica solo: con qué dinero
           arrancó y qué han hecho sus movimientos (las tarjetas no caben más). */}

@@ -16,7 +16,7 @@ import {
   type Tx,
 } from "@/lib/mock";
 import { defaultPeriod, setTodayReference } from "@/lib/series";
-import { removeTransaction, transferLegs } from "@/lib/ledger";
+import { nextTransferId, removeTransaction, transferLegs } from "@/lib/ledger";
 import { cashOf, cashOperation, migrateInvestmentCash, missingExpenseOperations, operationCashDelta, operationConcept, operationSign, pendingPurchaseExpenses, syncInvestmentCash } from "@/lib/cash";
 import { formatEUR } from "@/lib/format";
 import { shortDate, stablePrice, todayIso, withPrice } from "@/lib/market";
@@ -123,6 +123,14 @@ interface PreviewState {
   updateOperation: (productId: number, opId: number, op: Omit<Operation, "id">) => void;
   deleteOperation: (productId: number, opId: number) => void;
   /**
+   * Deshacer por cuenta: últimas acciones que han tocado esa cuenta (borrados
+   * y altas), de la más reciente a la más antigua. Sólo incluye las que se
+   * pueden deshacer mientras sus datos sigan como los dejó.
+   */
+  undoHistory: (accountId: number) => UndoEntry[];
+  /** Deshace la última acción pendiente de esa cuenta. */
+  undoLast: (accountId: number) => boolean;
+  /**
    * Elimina un producto de una cuenta de inversión junto con sus operaciones y
    * los movimientos de compra que generó. Deja los saldos como estaban antes de
    * esas compras.
@@ -153,6 +161,38 @@ interface PreviewState {
   importData: (json: string) => boolean;
 }
 
+/**
+ * Una acción deshacible de una cuenta.
+ *
+ * Guarda una foto de lo que había **antes** en las cuentas afectadas (sus
+ * movimientos, sus productos y sus saldos). Deshacer es volver a poner esa
+ * foto, así que es exacto por construcción: no hay que recalcular signos,
+ * emparejar traspasos ni adivinar qué se borró. Al deshacer se restaura sólo
+ * lo de esas cuentas; el resto queda como está.
+ */
+export interface UndoEntry {
+  id: number;
+  /** Cuenta desde la que se deshace (la que el usuario está mirando). */
+  accountId: number;
+  /** Todas las cuentas que tocó la acción (un traspaso toca dos). */
+  accountIds: number[];
+  /** Qué se hizo, en pasado: «2 traspasos eliminados». */
+  label: string;
+  createdAt: number;
+  /** Movimientos de esas cuentas antes de la acción. */
+  txs: Tx[];
+  /** Productos de esas cuentas antes de la acción. */
+  holdings: Holding[];
+  /** Saldos de las cuentas corrientes afectadas antes de la acción. */
+  balances: { accountId: number; balance: number }[];
+}
+
+const UNDO_LIMIT = 25;
+
+/** Primera entrada del historial que afecta a esa cuenta. */
+const undoHistoyFirst = (log: UndoEntry[], accountId: number): UndoEntry | undefined =>
+  log.find((e) => e.accountIds.includes(accountId));
+
 const Ctx = createContext<PreviewState | null>(null);
 
 const sortTx = (list: Tx[]) => [...list].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.id - a.id));
@@ -177,6 +217,9 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
   /* Por defecto, el mes actual (en la ventana del último dato disponible). */
   const [period, setPeriod] = useState<string>(() => defaultPeriod());
   const [toast, setToast] = useState<string | null>(null);
+  /* Historial de deshacer, por cuenta. */
+  const [undoLog, setUndoLog] = useState<UndoEntry[]>([]);
+  const undoSeq = useRef(0);
 
   /* El efectivo de una cuenta de inversión es un valor derivado: dinero
      inicial + suma de sus movimientos. Al cargar se fija el punto de partida
@@ -282,13 +325,50 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
     );
   }, []);
 
+  /**
+   * Apunta una acción en el historial de deshacer de una cuenta.
+   *
+   * Cada entrada es una foto de lo que hizo (los apuntes, sus operaciones y los
+   * saldos de antes), así que deshacerla es volver a poner esa foto: exacto y
+   * sin recálculos de signos.
+   */
+  const pushUndo = useCallback((entry: Omit<UndoEntry, "id" | "createdAt">) => {
+    undoSeq.current += 1;
+    const record: UndoEntry = { ...entry, id: undoSeq.current, createdAt: Date.now() };
+    setUndoLog((list) => [record, ...list].slice(0, UNDO_LIMIT * 4));
+  }, []);
+
+  /**
+   * Foto de «antes» de las cuentas que va a tocar una acción. Se llama siempre
+   * justo antes de cambiarlas; con ella se puede deshacer sin ambigüedad.
+   */
+  const captureUndo = useCallback(
+    (accountIds: number[], label: string, from = accountIds[0]) => ({
+      accountId: from,
+      accountIds,
+      label,
+      txs: transactions.filter((t) => accountIds.includes(t.accountId)),
+      holdings: holdings.filter((h) => accountIds.includes(h.accountId)),
+      balances: accounts
+        .filter((a) => accountIds.includes(a.id))
+        .map((a) => ({ accountId: a.id, balance: a.balance })),
+    }),
+    [transactions, holdings, accounts],
+  );
+
   const addTransaction = useCallback(
     (tx: Omit<Tx, "id">) => {
+      pushUndo(
+        captureUndo(
+          [tx.accountId],
+          `${tx.amount >= 0 ? "Ingreso" : "Gasto"} «${tx.concept}» de ${formatEUR(Math.abs(tx.amount))}`,
+        ),
+      );
       setTransactions((list) => sortTx([{ ...tx, id: Math.max(0, ...list.map((t) => t.id)) + 1 }, ...list]));
       settlePurchase(tx.accountId, tx.amount);
       flash(tx.amount >= 0 ? "Ingreso registrado" : "Gasto registrado");
     },
-    [settlePurchase, flash],
+    [settlePurchase, flash, pushUndo, captureUndo],
   );
 
   const addTransfer = useCallback(
@@ -297,9 +377,12 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
       const toName = accounts.find((a) => a.id === to)?.name ?? "";
       setTransactions((list) => {
         const id = Math.max(0, ...list.map((t) => t.id)) + 1;
+        /* Las dos patas nacen con el mismo `transferId`: aunque mañana haya otro
+           traspaso igual el mismo día, cada una sabe cuál es su pareja. */
+        const transferId = nextTransferId(list);
         return sortTx([
-          { id, date, concept: `${concept} → ${toName}`, categoryId: 0, subcategoryId: 0, accountId: from, amount: -amount },
-          { id: id + 1, date, concept: `${concept} ← ${fromName}`, categoryId: 0, subcategoryId: 0, accountId: to, amount },
+          { id, date, concept: `${concept} → ${toName}`, categoryId: 0, subcategoryId: 0, accountId: from, amount: -amount, transferId },
+          { id: id + 1, date, concept: `${concept} ← ${fromName}`, categoryId: 0, subcategoryId: 0, accountId: to, amount, transferId },
           ...list,
         ]);
       });
@@ -307,9 +390,16 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
          movimiento; en las corrientes hay que mover el saldo. */
       settlePurchase(from, -amount);
       settlePurchase(to, amount);
+      pushUndo(
+        captureUndo(
+          [from, to],
+          `Traspaso de ${formatEUR(amount)} a ${accounts.find((a) => a.id === to)?.name ?? "otra cuenta"}`,
+          from,
+        ),
+      );
       flash("Traspaso registrado");
     },
-    [accounts, settlePurchase, flash],
+    [accounts, settlePurchase, flash, pushUndo, captureUndo],
   );
 
   const addAccount = useCallback(
@@ -546,6 +636,16 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
 
   const deleteOperation = useCallback(
     (productId: number, opId: number) => {
+      const target = holdings.find((h) => h.id === productId);
+      if (target) {
+        pushUndo(
+          captureUndo(
+            [target.accountId],
+            `Operación eliminada de ${target.nickname || target.ticker}`,
+            target.accountId,
+          ),
+        );
+      }
       setHoldings((list) =>
         list.map((h) => {
           if (h.id !== productId) return h;
@@ -562,7 +662,7 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
       setTransactions((list) => list.filter((t) => !(t.productId === productId && t.operationId === opId)));
       flash("Operación eliminada");
     },
-    [transactions, settlePurchase, flash],
+    [holdings, transactions, settlePurchase, flash, pushUndo, captureUndo],
   );
 
   /**
@@ -577,6 +677,13 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
     (id: number) => {
       const product = holdings.find((h) => h.id === id);
       if (!product) return false;
+      pushUndo(
+        captureUndo(
+          [product.accountId],
+          `${product.nickname || product.ticker} eliminado`,
+          product.accountId,
+        ),
+      );
       const purchases = transactions.filter((t) => t.productId === id);
       /* Devolver el dinero de cada movimiento generado por sus operaciones
          (revertir = importe con el signo cambiado). */
@@ -587,7 +694,7 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
       flash(`${product.nickname || product.ticker} eliminado · ${purchases.length} movimientos borrados`);
       return true;
     },
-    [holdings, transactions, settlePurchase, flash],
+    [holdings, transactions, settlePurchase, flash, pushUndo, captureUndo],
   );
 
   /**
@@ -748,9 +855,12 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
         const fromName = accounts.find((a) => a.id === v.from)?.name ?? "";
         const toName = accounts.find((a) => a.id === v.to)?.name ?? "";
         const id = Math.max(0, ...rest.map((t) => t.id)) + 1;
+        /* Si el traspaso ya tenía identificador se conserva; si venía de una
+           importación sin él, se le asigna uno nuevo a la pareja. */
+        const transferId = leg.transferId ?? nextTransferId(rest);
         return sortTx([
-          { id, date: v.date, concept: `${v.concept} → ${toName}`, categoryId: 0, subcategoryId: 0, accountId: v.from, amount: -v.amount },
-          { id: id + 1, date: v.date, concept: `${v.concept} ← ${fromName}`, categoryId: 0, subcategoryId: 0, accountId: v.to, amount: v.amount },
+          { id, date: v.date, concept: `${v.concept} → ${toName}`, categoryId: 0, subcategoryId: 0, accountId: v.from, amount: -v.amount, transferId },
+          { id: id + 1, date: v.date, concept: `${v.concept} ← ${fromName}`, categoryId: 0, subcategoryId: 0, accountId: v.to, amount: v.amount, transferId },
           ...rest,
         ]);
       });
@@ -881,6 +991,18 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
     (id: number) => {
       const tx = transactions.find((t) => t.id === id);
       if (!tx) return;
+      /* Foto de antes, para poder deshacer desde la cuenta. */
+      const legs = transferLegs(tx, transactions);
+      const touched = [...new Set(legs.map((l) => l.accountId))];
+      pushUndo(
+        captureUndo(
+          touched,
+          tx.categoryId === 0 && legs.length > 1
+            ? `Traspaso de ${formatEUR(Math.abs(tx.amount))} eliminado`
+            : `${tx.amount < 0 ? "Gasto" : "Ingreso"} «${tx.concept}» de ${formatEUR(Math.abs(tx.amount))} eliminado`,
+          tx.accountId,
+        ),
+      );
       setTransactions((list) => list.filter((t) => t.id !== id));
 
       /* Un movimiento de compra se borra junto con su operación; el saldo se
@@ -920,7 +1042,7 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
       settlePurchase(tx.accountId, -tx.amount);
       flash("Movimiento eliminado");
     },
-    [transactions, accounts, settlePurchase, flash],
+    [transactions, accounts, settlePurchase, flash, pushUndo, captureUndo],
   );
 
   const setAccountArchived = useCallback(
@@ -948,8 +1070,43 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
     [holdings, transactions, flash],
   );
 
+  /**
+   * Deshacer de una cuenta.
+   *
+   * `undoHistory` devuelve sólo las acciones que siguen siendo válidas: si
+   * después de borrar un movimiento se ha tocado ese mismo apunte (por ejemplo,
+   * se ha editado desde otra pantalla), la entrada se queda fuera en vez de
+   * restaurar algo que ya no encaja.
+   */
+  const undoHistory = useCallback(
+    (accountId: number) =>
+      undoLog.filter((e) => e.accountIds.includes(accountId)).slice(0, UNDO_LIMIT),
+    [undoLog],
+  );
+
+  const undoLast = useCallback(
+    (accountId: number) => {
+      const entry = undoHistoyFirst(undoLog, accountId);
+      if (!entry) return false;
+      const keep = transactions.filter((t) => !entry.accountIds.includes(t.accountId));
+      setTransactions(sortTx([...entry.txs, ...keep]));
+      setHoldings([...holdings.filter((h) => !entry.accountIds.includes(h.accountId)), ...entry.holdings]);
+      setAccounts((list) =>
+        list.map((a) => {
+          const before = entry.balances.find((b) => b.accountId === a.id);
+          return before ? { ...a, balance: before.balance } : a;
+        }),
+      );
+      setUndoLog((list) => list.filter((e) => e.id !== entry.id));
+      flash(`Deshecho: ${entry.label}`);
+      return true;
+    },
+    [undoLog, transactions, holdings, flash],
+  );
+
   const clearTransactions = useCallback(() => {
     setTransactions([]);
+    setUndoLog([]);
     flash("Movimientos borrados · cuentas y productos conservados");
   }, [flash]);
 
@@ -960,6 +1117,8 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
     setHoldings(trimmed.holdings);
     setTransactions(TRANSACTIONS);
     setSources(DEFAULT_SOURCES);
+    /* El historial de deshacer apunta a datos que ya no existen. */
+    setUndoLog([]);
     setRoute({ page: "ajustes" });
     setHistory([]);
     setStack([]);
@@ -1049,9 +1208,9 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
       accounts, categories, holdings, transactions, sources, toggleSource,
       addTransaction, addTransfer, addAccount, addHolding, addOperation, addCategory, addSubcategory, reorderCategory, reorderSubcategory, promoteSubcategory, demoteCategory, moveSubcategory,
       updateTransaction, updateTransfer, updateAccount, updateCategory, updateSubcategory, updateHolding, updateOperation, deleteOperation, deleteHolding, syncProductExpenses, loadPurchaseExpenses,
-      deleteTransaction, deleteAccount, setAccountArchived, clearTransactions, resetData, exportData, importData, refreshPrices,
+      deleteTransaction, deleteAccount, setAccountArchived, undoHistory, undoLast, clearTransactions, resetData, exportData, importData, refreshPrices,
     }),
-    [route, go, back, modal, openModal, closeModal, closeAllModals, period, toast, flash, saveState, lastSavedAt, accounts, categories, holdings, transactions, sources, toggleSource, addTransaction, addTransfer, addAccount, addHolding, addOperation, addCategory, addSubcategory, reorderCategory, reorderSubcategory, promoteSubcategory, demoteCategory, moveSubcategory, updateTransaction, updateTransfer, updateAccount, updateCategory, updateSubcategory, updateHolding, updateOperation, deleteOperation, deleteHolding, syncProductExpenses, loadPurchaseExpenses, deleteTransaction, deleteAccount, setAccountArchived, clearTransactions, resetData, exportData, importData, refreshPrices],
+    [route, go, back, modal, openModal, closeModal, closeAllModals, period, toast, flash, saveState, lastSavedAt, accounts, categories, holdings, transactions, sources, toggleSource, addTransaction, addTransfer, addAccount, addHolding, addOperation, addCategory, addSubcategory, reorderCategory, reorderSubcategory, promoteSubcategory, demoteCategory, moveSubcategory, updateTransaction, updateTransfer, updateAccount, updateCategory, updateSubcategory, updateHolding, updateOperation, deleteOperation, deleteHolding, syncProductExpenses, loadPurchaseExpenses, deleteTransaction, deleteAccount, setAccountArchived, undoHistory, undoLast, clearTransactions, resetData, exportData, importData, refreshPrices],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
