@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronRight, Database, Download, FileArchive, Globe, KeyRound, ListTree, LoaderCircle, Palette, Pencil, Plus, RefreshCw, RotateCcw, ShieldCheck, TableProperties, Tag, Trash2, TriangleAlert, Upload, Check, X } from "lucide-react";
+import { Calculator, ChevronRight, Database, Download, FileArchive, Globe, KeyRound, ListTree, LoaderCircle, Palette, Pencil, Plus, RefreshCw, RotateCcw, ShieldCheck, TableProperties, Tag, Trash2, TriangleAlert, Upload, Check, X } from "lucide-react";
 import { strFromU8, unzipSync } from "fflate";
 import { buildSnapshot, type ImportSummary } from "@/lib/moneymatter";
 import { findBackupInZip } from "@/lib/backup";
@@ -844,7 +844,7 @@ function MoneyMatterImport() {
 
 export function SettingsView() {
   const { arch, cfg, patchConfig, isMobile } = useArch();
-  const { accounts, holdings, categories, transactions, sources, toggleSource, importData, resetData, openModal } = usePreview();
+  const { accounts, holdings, categories, transactions, sources, toggleSource, importData, resetData, openModal, recalcAllAccounts } = usePreview();
   const lib = usePaletteLibrary();
   const active = lib.resolve(cfg.paletteKey);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -1033,6 +1033,22 @@ export function SettingsView() {
           />
           <SettingRow icon={<Database className="h-4 w-4" />} colorIdx={1} title="Importar / restaurar datos" hint="Acepta el ZIP de copia de Bilibank o el JSON exacto" right={<Btn variant="ghost" size="sm" icon={<Upload className="h-3.5 w-3.5" />} onClick={() => fileRef.current?.click()}>Importar</Btn>} />
           <MoneyMatterImport />
+          <SettingRow
+            icon={<Calculator className="h-4 w-4" />}
+            colorIdx={5}
+            title="Recalcular los saldos de todas las cuentas"
+            hint="Rehace cada saldo con sus movimientos, sin borrar ni cambiar ninguno. Arregla los descuadres de borrados antiguos sin volver a la última copia"
+            right={
+              <Btn
+                variant="ghost"
+                size="sm"
+                icon={<Calculator className="h-3.5 w-3.5" />}
+                onClick={() => recalcAllAccounts()}
+              >
+                Recalcular todas
+              </Btn>
+            }
+          />
           <SettingRow icon={<RotateCcw className="h-4 w-4" />} colorIdx={4} title="Restablecer datos de ejemplo" hint="Vuelve a las 10 cuentas, 8 categorías y 10 productos iniciales" right={<Btn variant="ghost" size="sm" onClick={resetData}>Restablecer</Btn>} />
           <div className="mt-3 grid grid-cols-2 gap-2 text-[11px] pv-muted">
             <span>{accounts.length} cuentas</span><span>{holdings.length} productos</span>

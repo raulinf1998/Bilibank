@@ -17,8 +17,8 @@ import {
 } from "@/lib/mock";
 import { defaultPeriod, setTodayReference } from "@/lib/series";
 import { nextTransferId, removeTransaction, transferLegs } from "@/lib/ledger";
-import { cashOf, cashOperation, migrateInvestmentCash, missingExpenseOperations, operationCashDelta, operationConcept, operationSign, pendingPurchaseExpenses, syncInvestmentCash } from "@/lib/cash";
-import { formatEUR } from "@/lib/format";
+import { cashOf, cashOperation, migrateInvestmentCash, migrateOpeningBalance, recalcPreview, recalcPreviews, missingExpenseOperations, operationCashDelta, operationConcept, operationSign, pendingPurchaseExpenses, syncInvestmentCash } from "@/lib/cash";
+import { formatEUR, formatSigned } from "@/lib/format";
 import { shortDate, stablePrice, todayIso, withPrice } from "@/lib/market";
 import { demoteCategory as demoteInTree, moveItem, moveSubcategory as moveSubInTree, promoteSubcategory as promoteInTree, remapTransaction } from "@/lib/category-tree";
 import type { ArchetypeDef, DesignConfig, DonutKey } from "@/lib/themes";
@@ -131,6 +131,15 @@ interface PreviewState {
   /** Deshace la última acción pendiente de esa cuenta. */
   undoLast: (accountId: number) => boolean;
   /**
+   * Recalcula los saldos desde los movimientos (sin borrar ni cambiar ninguno).
+   * Es la forma de arreglar una cuenta que se quedó descuadrada —por ejemplo,
+   * tras borrar traspasos con una versión anterior— sin perder los cambios
+   * hechos desde la última copia. Se puede deshacer.
+   */
+  recalcAccount: (accountId: number, opening?: number) => boolean;
+  /** Recalcula todas las cuentas de una vez. Devuelve cuántas ha corregido. */
+  recalcAllAccounts: () => number;
+  /**
    * Elimina un producto de una cuenta de inversión junto con sus operaciones y
    * los movimientos de compra que generó. Deja los saldos como estaban antes de
    * esas compras.
@@ -189,6 +198,21 @@ export interface UndoEntry {
 
 const UNDO_LIMIT = 25;
 
+/**
+ * Dinero invertido de un producto según sus operaciones: compras y aportaciones
+ * suman su coste (participaciones × precio + comisiones) y las ventas lo bajan
+ * en su coste medio.
+ */
+function roundInvested(ops: Operation[]): number {
+  let invested = 0;
+  for (const op of ops) {
+    const cost = Math.abs(op.units * op.price) + Math.abs(op.fees);
+    if (op.type === "venta") invested -= cost;
+    else invested += cost;
+  }
+  return Math.round(Math.max(invested, 0) * 100) / 100;
+}
+
 /** Primera entrada del historial que afecta a esa cuenta. */
 const undoHistoyFirst = (log: UndoEntry[], accountId: number): UndoEntry | undefined =>
   log.find((e) => e.accountIds.includes(accountId));
@@ -228,10 +252,12 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
   const seedAccounts = initialData?.accounts?.length ? initialData.accounts : ACCOUNTS;
   const seedHoldings = initialData?.holdings?.length ? initialData.holdings : HOLDINGS;
   const seedTransactions = initialData?.transactions ? initialData.transactions : TRANSACTIONS;
-  const trimmed = useMemo(
-    () => migrateInvestmentCash(seedAccounts, seedHoldings, seedTransactions),
-    [seedAccounts, seedHoldings, seedTransactions],
-  );
+  const trimmed = useMemo(() => {
+    const investment = migrateInvestmentCash(seedAccounts, seedHoldings, seedTransactions);
+    /* Y el dinero inicial de las corrientes que se guardó igual al saldo actual. */
+    const opening = migrateOpeningBalance(investment.accounts, seedTransactions);
+    return { ...investment, accounts: opening.accounts };
+  }, [seedAccounts, seedHoldings, seedTransactions]);
   const [rawAccounts, setAccounts] = useState<Account[]>(trimmed.accounts);
   const [categories, setCategories] = useState<Category[]>(initialData?.categories?.length ? initialData.categories : CATEGORIES);
   const [holdings, setHoldings] = useState<Holding[]>(trimmed.holdings);
@@ -1104,6 +1130,98 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
     [undoLog, transactions, holdings, flash],
   );
 
+  /**
+   * Pone los saldos de una cuenta como dicen sus movimientos: dinero inicial más
+   * todo lo que ha entrado y salido. No toca ni un apunte.
+   *
+   * En las cuentas corrientes corrige `balance` (el descuadre típico: borrados
+   * con el signo invertido). En las de inversión el efectivo ya se deriva solo,
+   * así que lo que se recompone es el punto de partida del dinero invertido a
+   * partir de sus operaciones.
+   */
+  const recalcAccount = useCallback(
+    (accountId: number, opening?: number) => {
+      const account = accounts.find((a) => a.id === accountId);
+      if (!account) return false;
+      const preview = recalcPreview(account, holdings, transactions, opening);
+      pushUndo(captureUndo([accountId], `Saldos recalculados (${formatSigned(preview.delta)})`, accountId));
+
+      if (preview.kind === "corriente") {
+        /* Se guarda el saldo Y el dinero inicial con el que se ha recontado, para
+           que el siguiente recálculo parta de lo mismo. */
+        const opening = Math.round((preview.recalculated - preview.net) * 100) / 100;
+        setAccounts((list) =>
+          list.map((a) =>
+            a.id === accountId ? { ...a, balance: preview.recalculated, initialBalance: opening } : a,
+          ),
+        );
+      } else {
+        /* El efectivo de una cuenta de inversión sale de `cashOpening` más sus
+           movimientos, y el efectivo ya está bien. El dinero invertido se
+           recompone con las operaciones de sus productos, para que la ganancia
+           latente no arrastre un coste mal apuntado. */
+        setHoldings((list) =>
+          list.map((h) => {
+            if (h.accountId !== accountId) return h;
+            const ops = h.operations.filter((op) => op.type === "compra" || op.type === "aportacion" || op.type === "venta");
+            if (!ops.length) return h;
+            const invested = roundInvested(ops);
+            return invested === h.invested ? h : { ...h, invested };
+          }),
+        );
+      }
+      flash(
+        preview.delta === 0
+          ? `${account.name}: las cuentas ya cuadraban`
+          : `${account.name}: saldo corregido en ${formatSigned(preview.delta)}`,
+      );
+      return true;
+    },
+    [accounts, holdings, transactions, pushUndo, captureUndo, flash],
+  );
+
+  /**
+   * Recalcula todas las cuentas en una sola pasada, con una única entrada en el
+   * historial de deshacer. Devuelve cuántas han cambiado de saldo.
+   */
+  const recalcAllAccounts = useCallback(() => {
+    const previews = recalcPreviews(accounts, holdings, transactions);
+    const changed = previews.filter((p) => Math.abs(p.delta) > 0.004);
+    if (!changed.length) {
+      flash("Todos los saldos cuadran ya con sus movimientos");
+      return 0;
+    }
+    pushUndo(
+      captureUndo(
+        changed.map((p) => p.accountId),
+        `Saldos recalculados en ${changed.length} ${changed.length === 1 ? "cuenta" : "cuentas"}`,
+        changed[0].accountId,
+      ),
+    );
+    setAccounts((list) =>
+      list.map((a) => {
+        const preview = previews.find((p) => p.accountId === a.id && p.kind === "corriente");
+        return preview && Math.abs(preview.delta) > 0.004 ? { ...a, balance: preview.recalculated } : a;
+      }),
+    );
+    const inversionIds = new Set(changed.filter((p) => p.kind === "inversion").map((p) => p.accountId));
+    if (inversionIds.size) {
+      setHoldings((list) =>
+        list.map((h) => {
+          if (!inversionIds.has(h.accountId)) return h;
+          const ops = h.operations.filter((op) => op.type === "compra" || op.type === "aportacion" || op.type === "venta");
+          if (!ops.length) return h;
+          const invested = roundInvested(ops);
+          return invested === h.invested ? h : { ...h, invested };
+        }),
+      );
+    }
+    flash(
+      `${changed.length} ${changed.length === 1 ? "cuenta corregida" : "cuentas corregidas"} · se puede deshacer`,
+    );
+    return changed.length;
+  }, [accounts, holdings, transactions, pushUndo, captureUndo, flash]);
+
   const clearTransactions = useCallback(() => {
     setTransactions([]);
     setUndoLog([]);
@@ -1111,7 +1229,8 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
   }, [flash]);
 
   const resetData = useCallback(() => {
-    const trimmed = migrateInvestmentCash(ACCOUNTS, HOLDINGS, TRANSACTIONS);
+    const investment = migrateInvestmentCash(ACCOUNTS, HOLDINGS, TRANSACTIONS);
+    const trimmed = { ...investment, accounts: migrateOpeningBalance(investment.accounts, TRANSACTIONS).accounts };
     setAccounts(trimmed.accounts);
     setCategories(CATEGORIES);
     setHoldings(trimmed.holdings);
@@ -1208,9 +1327,9 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
       accounts, categories, holdings, transactions, sources, toggleSource,
       addTransaction, addTransfer, addAccount, addHolding, addOperation, addCategory, addSubcategory, reorderCategory, reorderSubcategory, promoteSubcategory, demoteCategory, moveSubcategory,
       updateTransaction, updateTransfer, updateAccount, updateCategory, updateSubcategory, updateHolding, updateOperation, deleteOperation, deleteHolding, syncProductExpenses, loadPurchaseExpenses,
-      deleteTransaction, deleteAccount, setAccountArchived, undoHistory, undoLast, clearTransactions, resetData, exportData, importData, refreshPrices,
+      deleteTransaction, deleteAccount, setAccountArchived, undoHistory, undoLast, recalcAccount, recalcAllAccounts, clearTransactions, resetData, exportData, importData, refreshPrices,
     }),
-    [route, go, back, modal, openModal, closeModal, closeAllModals, period, toast, flash, saveState, lastSavedAt, accounts, categories, holdings, transactions, sources, toggleSource, addTransaction, addTransfer, addAccount, addHolding, addOperation, addCategory, addSubcategory, reorderCategory, reorderSubcategory, promoteSubcategory, demoteCategory, moveSubcategory, updateTransaction, updateTransfer, updateAccount, updateCategory, updateSubcategory, updateHolding, updateOperation, deleteOperation, deleteHolding, syncProductExpenses, loadPurchaseExpenses, deleteTransaction, deleteAccount, setAccountArchived, undoHistory, undoLast, clearTransactions, resetData, exportData, importData, refreshPrices],
+    [route, go, back, modal, openModal, closeModal, closeAllModals, period, toast, flash, saveState, lastSavedAt, accounts, categories, holdings, transactions, sources, toggleSource, addTransaction, addTransfer, addAccount, addHolding, addOperation, addCategory, addSubcategory, reorderCategory, reorderSubcategory, promoteSubcategory, demoteCategory, moveSubcategory, updateTransaction, updateTransfer, updateAccount, updateCategory, updateSubcategory, updateHolding, updateOperation, deleteOperation, deleteHolding, syncProductExpenses, loadPurchaseExpenses, deleteTransaction, deleteAccount, setAccountArchived, undoHistory, undoLast, recalcAccount, recalcAllAccounts, clearTransactions, resetData, exportData, importData, refreshPrices],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

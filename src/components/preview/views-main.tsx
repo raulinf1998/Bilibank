@@ -2,7 +2,7 @@
 
 import { useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import {
-  ArrowLeftRight, Briefcase, Building2, ChevronLeft, ChevronRight, Coins, Download, Landmark, Pencil, PiggyBank,
+  ArrowLeftRight, Briefcase, Building2, Calculator, ChevronLeft, ChevronRight, Coins, Download, Landmark, Pencil, PiggyBank,
   Plus, ReceiptText, RefreshCw, Search, ShoppingCart, Trash2, TrendingUp, TriangleAlert, Undo2, Wallet,
 } from "lucide-react";
 import { HOLDING_CATEGORIES, KIND_LABEL, PERIODS, SERIES, holdingValue, subColor, subIconKey, type Account, type Category, type Holding, type Operation, type Tx, periodOptions } from "@/lib/mock";
@@ -16,12 +16,12 @@ import { FULL_DAYS, TODAY, addDays, periodChipExtra, periodRange, bucketLabels, 
 import { formatEUR, formatEUR0, formatNum, formatPct, formatDate, formatFullDate, formatSigned } from "@/lib/format";
 import { shortDate, todayIso } from "@/lib/market";
 import { isTransfer, runningBalances, singleAccount, transferEndpoints } from "@/lib/ledger";
-import { cashOf, missingExpenseOperations, pendingPurchaseExpenses, productsValueOf, valueOf } from "@/lib/cash";
+import { cashOf, missingExpenseOperations, pendingPurchaseExpenses, productsValueOf, recalcPreview, suggestedOpening, valueOf } from "@/lib/cash";
 import { CompareBars, Donut, HBars, MultiLines, Sparkline, StackedArea, StackedBars, TrendChart, downsample } from "./charts";
 import { PriceChartWithPurchases } from "./purchase-chart";
 import { operationResults, operationTotals } from "@/lib/operations";
 import { HoverLayer, TipBody, TipRow } from "./hover";
-import { BucketAxis, Btn, Chip, KpiGroup, Panel, PanelGrid, PageHeader, RowList, SectionTitle, Segmented, Select, Stack, TimeAxis } from "./primitives";
+import { BucketAxis, Btn, Chip, Field, Input, KpiGroup, Modal, Panel, PanelGrid, PageHeader, RowList, SectionTitle, Segmented, Select, Stack, TimeAxis } from "./primitives";
 import { useArch, usePreview } from "./state";
 
 export { CAT_ICON };
@@ -944,6 +944,135 @@ function UndoNotice({ accountId }: { accountId: number }) {
   );
 }
 
+/**
+ * Recalcular una cuenta sin perder nada.
+ *
+ * Rehace el saldo a partir de sus movimientos (dinero inicial + todo lo que ha
+ * entrado y salido) sin borrar ni cambiar ningún apunte. Sirve para arreglar
+ * una cuenta descuadrada por los borrados antiguos sin volver a la última copia
+ * de seguridad.
+ *
+ * Antes de aplicar nada enseña exactamente cuánto va a cambiar, y después se
+ * puede deshacer con el botón de la cuenta.
+ */
+function RecalcButton({ acc }: { acc: Account }) {
+  const { accounts, holdings, transactions, recalcAccount } = usePreview();
+  const [confirm, setConfirm] = useState(false);
+  const current = accounts.find((a) => a.id === acc.id) ?? acc;
+  /* Punto de partida: el que la app supone (0 si el import guardó mal el saldo
+     inicial) y, si el usuario lo cambia, el que él diga. */
+  const suggested = suggestedOpening(current, transactions);
+  const [opening, setOpening] = useState<string | null>(null);
+  const openingValue = opening === null ? suggested : Number(String(opening).replace(",", ".")) || 0;
+  const preview = useMemo(
+    () => recalcPreview(current, holdings, transactions, openingValue),
+    [current, holdings, transactions, openingValue],
+  );
+  const changes = Math.abs(preview.delta) > 0.004;
+
+  const run = () => {
+    recalcAccount(acc.id, openingValue);
+    setConfirm(false);
+    setOpening(null);
+  };
+
+  if (!confirm) {
+    return (
+      <Btn
+        variant="ghost"
+        icon={<Calculator className="h-3.5 w-3.5" />}
+        aria={
+          changes
+            ? `Recalcular el saldo desde los movimientos (cambiaría en ${formatSigned(preview.delta)})`
+            : "El saldo ya coincide con sus movimientos"
+        }
+        onClick={() => setConfirm(true)}
+      >
+        Recalcular
+      </Btn>
+    );
+  }
+
+  return (
+    <Modal
+      title={changes ? "Recalcular el saldo de esta cuenta" : "Esta cuenta ya cuadra"}
+      onClose={() => setConfirm(false)}
+      width={500}
+      footer={
+        <>
+          <Btn variant="ghost" onClick={() => setConfirm(false)}>Cancelar</Btn>
+          <Btn
+            icon={<Calculator className="h-3.5 w-3.5" />}
+            onClick={run}
+            disabled={!changes}
+          >
+            {changes ? `Corregir ${formatSigned(preview.delta)}` : "Nada que corregir"}
+          </Btn>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-3">
+        <p className="text-[13px] leading-relaxed" style={{ color: "var(--text)" }}>
+          Se rehace el saldo sumando <b>{preview.movements}</b> movimientos
+          {preview.kind === "corriente" ? " al dinero con el que arranca la cuenta" : " al efectivo inicial de la cuenta"}.
+          <b> No se borra ni se cambia ningún movimiento</b>, así que no pierdes nada de lo que has hecho.
+        </p>
+        <div className="grid grid-cols-3 gap-2">
+          {[
+            { label: "Ahora", value: formatEUR(preview.current) },
+            { label: "Tras recalcular", value: formatEUR(preview.recalculated) },
+            { label: "Diferencia", value: formatSigned(preview.delta) },
+          ].map((cell) => (
+            <div key={cell.label} style={{ padding: 10, borderRadius: "var(--radius)", background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+              <div className="pv-faint text-[10.5px] font-semibold uppercase tracking-wide">{cell.label}</div>
+              <div className="mt-0.5 text-[13.5px] font-bold tabular-nums" style={{ color: "var(--text)" }}>{cell.value}</div>
+            </div>
+          ))}
+        </div>
+        <div className="flex items-end gap-2">
+          <div className="min-w-0 flex-1">
+            <Field label="Dinero con el que arranca la cuenta">
+              <Input
+                inputMode="decimal"
+                value={opening === null ? String(suggested).replace(".", ",") : opening}
+                onChange={(e) => setOpening(e.target.value)}
+                placeholder="0,00"
+              />
+            </Field>
+          </div>
+          <span className="pv-num pb-2 text-[12px] tabular-nums pv-muted">
+            + {formatSigned(preview.net)} de {preview.movements} movimientos
+          </span>
+        </div>
+        <p className="pv-faint -mt-1 text-[11px] leading-snug">
+          Si esta cuenta ya tenía dinero antes de su primer movimiento, escribe cuánto: el saldo se rehace sumando ese
+          punto de partida a todos sus movimientos.
+        </p>
+        {preview.kind === "inversion" && (
+          <p className="pv-faint text-[11.5px] leading-relaxed">
+            En una cuenta de inversión el efectivo ya sale de sus movimientos; al recalcular también se recompone el
+            dinero invertido en sus productos a partir de las operaciones, y el valor de la cuenta quedaría en{" "}
+            <b style={{ color: "var(--text)" }}>{formatEUR(preview.total ?? 0)}</b>.
+          </p>
+        )}
+        {!changes ? (
+          <p className="text-[11.5px]" style={{ color: "var(--pos)" }}>
+            Los movimientos cuadran con el saldo: no hay nada que corregir.
+          </p>
+        ) : (
+          <p className="flex items-start gap-2 text-[11.5px] leading-relaxed" style={{ color: "var(--text)" }}>
+            <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: "var(--warning, #b45309)" }} />
+            <span>
+              Si el descuadre viene de borrados antiguos, esto lo deja como si nunca hubieran pasado. Se puede
+              deshacer con <b>Deshacer</b> en la cabecera de la cuenta.
+            </span>
+          </p>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
 function CurrentAccountDetail({ acc, embedded = false }: { acc: Account; embedded?: boolean }) {
   const { arch, isMobile } = useArch();
   const { accounts, holdings, transactions, categories, back, openModal, period } = usePreview();
@@ -975,6 +1104,7 @@ function CurrentAccountDetail({ acc, embedded = false }: { acc: Account; embedde
   const actions = (
     <>
       <Btn variant="ghost" icon={<Pencil className="h-3.5 w-3.5" />} onClick={() => openModal({ kind: "editAccount", accountId: acc.id })}>Editar</Btn>
+      <RecalcButton acc={acc} />
       <UndoButton accountId={acc.id} />
       <Btn icon={<Plus className="h-3.5 w-3.5" />} onClick={() => openModal({ kind: "tx", accountId: acc.id })}>Nuevo movimiento</Btn>
     </>
@@ -1108,6 +1238,7 @@ function InvestmentAccountDetail({ acc, embedded = false }: { acc: Account; embe
   const actions = (
     <>
       <Btn variant="ghost" icon={<Pencil className="h-3.5 w-3.5" />} onClick={() => openModal({ kind: "editAccount", accountId: acc.id })}>Editar</Btn>
+      <RecalcButton acc={acc} />
       <UndoButton accountId={acc.id} />
       <Btn variant="ghost" icon={<ArrowLeftRight className="h-3.5 w-3.5" />} onClick={() => openModal({ kind: "transfer" })}>Traspasar</Btn>
       <Btn
