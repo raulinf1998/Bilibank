@@ -16,7 +16,7 @@ import {
   type Tx,
 } from "@/lib/mock";
 import { defaultPeriod, setTodayReference } from "@/lib/series";
-import { removeTransaction } from "@/lib/ledger";
+import { removeTransaction, transferLegs } from "@/lib/ledger";
 import { cashOf, cashOperation, migrateInvestmentCash, missingExpenseOperations, operationCashDelta, operationConcept, operationSign, pendingPurchaseExpenses, syncInvestmentCash } from "@/lib/cash";
 import { formatEUR } from "@/lib/format";
 import { shortDate, stablePrice, todayIso, withPrice } from "@/lib/market";
@@ -555,9 +555,10 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
         }),
       );
       /* El movimiento de dinero de esa operación desaparece con ella y el
-         efectivo vuelve a como estaba antes de la compra/venta. */
+         efectivo vuelve a como estaba antes de la compra/venta: se revierte
+         aplicando su importe con el signo cambiado. */
       const linked = transactions.find((t) => t.productId === productId && t.operationId === opId);
-      if (linked) settlePurchase(linked.accountId, linked.amount);
+      if (linked) settlePurchase(linked.accountId, -linked.amount);
       setTransactions((list) => list.filter((t) => !(t.productId === productId && t.operationId === opId)));
       flash("Operación eliminada");
     },
@@ -577,8 +578,9 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
       const product = holdings.find((h) => h.id === id);
       if (!product) return false;
       const purchases = transactions.filter((t) => t.productId === id);
-      /* Devolver el dinero de cada movimiento generado por sus operaciones. */
-      for (const tx of purchases) settlePurchase(tx.accountId, tx.amount);
+      /* Devolver el dinero de cada movimiento generado por sus operaciones
+         (revertir = importe con el signo cambiado). */
+      for (const tx of purchases) settlePurchase(tx.accountId, -tx.amount);
       setHoldings((list) => list.filter((h) => h.id !== id));
       setTransactions((list) => list.filter((t) => t.productId !== id));
       setRoute((r) => (r.productId === id ? { page: r.page } : r));
@@ -715,16 +717,6 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
     [flash],
   );
 
-  const findSibling = (list: Tx[], tx: Tx) =>
-    list.find(
-      (t) =>
-        t.id !== tx.id &&
-        t.categoryId === 0 &&
-        t.accountId !== tx.accountId &&
-        t.date === tx.date &&
-        t.amount === -tx.amount,
-    );
-
   const updateTransaction = useCallback(
     (id: number, next: Omit<Tx, "id">) => {
       const old = transactions.find((t) => t.id === id);
@@ -749,8 +741,8 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
     (txId: number, v: { from: number; to: number; amount: number; date: string; concept: string }) => {
       const leg = transactions.find((t) => t.id === txId);
       if (!leg || leg.categoryId !== 0) return;
-      const sib = findSibling(transactions, leg);
-      const legs = sib ? [leg, sib] : [leg];
+      /* Las dos patas, con la misma regla que usa el borrado. */
+      const legs = transferLegs(leg, transactions);
       setTransactions((list) => {
         const rest = list.filter((t) => !legs.some((l) => l.id === t.id));
         const fromName = accounts.find((a) => a.id === v.from)?.name ?? "";
@@ -904,7 +896,7 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
             return { ...withOp(h, old, -1), operations: h.operations.filter((o) => o.id !== operationId) };
           }),
         );
-        settlePurchase(tx.accountId, tx.amount);
+        settlePurchase(tx.accountId, -tx.amount);
         flash("Movimiento y operación de compra eliminados");
         return;
       }
@@ -912,13 +904,15 @@ export function PreviewDataProvider({ children, initialRoute, initialModal, init
       /* Un traspaso son dos apuntes (salida y entrada): se borran siempre los
          dos, aunque la baja se pida desde una sola de las cuentas. */
       if (tx.categoryId === 0) {
-        const sib = findSibling(transactions, tx);
         const next = removeTransaction(tx, transactions, accounts);
         setTransactions(next.transactions);
-        /* El traspaso mueve efectivo: se revierte en la caja de las cuentas de
-           inversión y en el saldo de las corrientes, en las dos patas. */
-        settlePurchase(tx.accountId, tx.amount);
-        if (sib) settlePurchase(sib.accountId, sib.amount);
+        /* Al borrar, el dinero vuelve a donde estaba: la pata que salió
+           recupera lo transferido y la que entró lo pierde. Por eso se aplica
+           el importe con el signo cambiado (revertir = -amount) y sólo a las
+           patas que de verdad se han eliminado. */
+        for (const leg of transferLegs(tx, transactions)) {
+          settlePurchase(leg.accountId, -leg.amount);
+        }
         flash(next.removed > 1 ? "Traspaso eliminado en las dos cuentas" : "Traspaso eliminado");
         return;
       }

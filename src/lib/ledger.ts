@@ -83,6 +83,26 @@ export function runningBalances(accounts: Account[], transactions: Tx[]): Map<nu
 }
 
 /**
+ * Patas que componen un traspaso: el apunte pedido y su pareja (mismo día,
+ * importe opuesto y otra cuenta), si existe.
+ *
+ * Es la única fuente de verdad de «qué se borra y qué se revierte»: la usan
+ * `removeTransaction` y el borrado del estado, para que nunca se revierta una
+ * pata distinta de la que se elimina (o dos veces la misma).
+ */
+export function transferLegs(tx: Tx, transactions: Tx[]): Tx[] {
+  if (!isTransfer(tx)) return [tx];
+  return transactions.filter(
+    (t) =>
+      t.id === tx.id ||
+      (t.categoryId === 0 &&
+        t.accountId !== tx.accountId &&
+        t.date === tx.date &&
+        Math.abs(t.amount + tx.amount) < 0.005),
+  );
+}
+
+/**
  * Borra un movimiento y devuelve el libro resultante.
  * Si el apunte es un traspaso (`categoryId` 0) se eliminan SIEMPRE las dos
  * patas —aunque la baja se pida desde una sola cuenta— y se revierten los
@@ -93,16 +113,7 @@ export function removeTransaction(
   transactions: Tx[],
   accounts: Account[],
 ): { transactions: Tx[]; accounts: Account[]; removed: number } {
-  const legs = isTransfer(tx)
-    ? transactions.filter(
-        (t) =>
-          t.id === tx.id ||
-          (t.categoryId === 0 &&
-            t.accountId !== tx.accountId &&
-            t.date === tx.date &&
-            Math.abs(t.amount + tx.amount) < 0.005),
-      )
-    : [tx];
+  const legs = transferLegs(tx, transactions);
   const ids = new Set(legs.map((l) => l.id));
   return {
     transactions: transactions.filter((t) => !ids.has(t.id)),
